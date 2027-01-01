@@ -366,6 +366,15 @@ class ReimportTests(unittest.TestCase):
             self.assertEqual(len(self.run_import()['removed_in_dashboard']), 1)
             self.assertEqual(self.names(), ['A/1.wav', 'A/2.wav', 'B/1.wav'])
 
+    def test_removed_song_with_a_mixed_case_extension_does_not_return_as_wav(self):
+        mp3 = self.tone('A/song.Mp3', 800)
+        self.tone('A/song.wav', 800)
+        self.run_import()
+        self.change('remove', 'A/song.Mp3')
+        mp3.unlink()
+        self.assertEqual(self.run_import()['removed_in_dashboard'], ['A/song.wav'])
+        self.assertEqual(self.names(), ['A/1.wav', 'A/2.wav', 'B/1.wav'])
+
     def test_mp3_added_beside_a_removed_wav_stays_out(self):
         self.change('remove', 'A/1.wav')
         self.tone('A/1.mp3', 800)

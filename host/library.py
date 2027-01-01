@@ -3,6 +3,7 @@
 import argparse
 import functools
 import hashlib
+import itertools
 import json
 import os
 import math
@@ -247,8 +248,9 @@ def merge_library(saved, found, unread, copy_digest):
             return True
         # The other format may be gone from the folder, but the library keeps the audio of a removed song.
         name = Path(formats[0]['source_filename'])
-        names = [name.with_suffix(suffix).as_posix() for suffix in ('.mp3', '.MP3', '.wav', '.WAV')
-                 if suffix.lower() != name.suffix.lower()]
+        other_format = '.wav' if name.suffix.lower() == '.mp3' else '.mp3'
+        names = [name.with_suffix(''.join(letters)).as_posix()
+                 for letters in itertools.product(*({c, c.upper()} for c in other_format))]
         return any(song_identity(other, digest) == identity for identity in removed - by_id.keys()
                    if (digest := copy_digest(identity)) for other in names)
 
