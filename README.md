@@ -16,6 +16,12 @@ python3 host/dashboard.py serve --data-dir "$demo_dir"
 
 Open the single-use login link printed in the terminal. Press Ctrl+C to stop the server.
 
+Each link works once. To get another link while the server runs, open a second terminal in the repository root. Set `demo_dir` to the same directory there, then run this command.
+
+```sh
+python3 host/dashboard.py login-url --data-dir "$demo_dir"
+```
+
 ## Build and hardware status
 Start with the [V1 bill of materials](docs/bill-of-materials.md) for parts, tools and printable enclosure files.
 

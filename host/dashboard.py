@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import shlex
 import shutil
 import socket
 import sqlite3
@@ -596,6 +597,12 @@ def login_url(app, host, port):
     return f'http://{authority}:{port}/login?' + urlencode(dict(token=app.token()))
 
 
+def login_command(app, host, port):
+    """The command that reaches this server, from any folder and with any data directory."""
+    return shlex.join(['python3', str(Path(__file__).resolve()), 'login-url', '--data-dir', str(app.directory),
+                       '--host', host, '--port', str(port)])
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest='command', required=True)
@@ -629,7 +636,7 @@ def main(argv=None):
             if sys.stdout.isatty():
                 print(login_url(app, args.host, server.server_port), flush=True)
             else:
-                print(f'Get a login link with: python3 host/dashboard.py login-url --port {server.server_port}', flush=True)
+                print('Get a login link with: ' + login_command(app, args.host, server.server_port), flush=True)
             server.serve_forever()
         return 0
     except KeyboardInterrupt:

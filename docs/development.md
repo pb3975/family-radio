@@ -18,7 +18,7 @@ To try the Wi-Fi setup flow, start the demo and visit the address printed by the
 python3 host/wifi_portal.py --port 8080
 ```
 
-For the dashboard demo, follow the [quick start](../README.md#try-the-dashboard). To build a local music manifest, set the source directory to a folder containing MP3 or WAV files you have permission to use.
+For the dashboard demo, follow the [quick start](../README.md#try-the-dashboard). To build a local music manifest, set the source directory to a folder containing MP3 or WAV files you have permission to use. The importer reads files directly inside that folder and skips subfolders. It needs FFmpeg.
 
 ```sh
 music_source="$HOME/Music"
@@ -126,7 +126,7 @@ Use these steps on a fresh Debian-based target with systemd, a working default A
    sudo systemctl daemon-reload
    ```
 
-3. Import at least one MP3 or WAV file. Set `music_source` to a directory the service account can read and traverse.
+3. Import at least one MP3 or WAV file. Set `music_source` to a directory the service account can read and traverse. Put the files directly in that directory because the importer skips subfolders.
 
    ```sh
    music_source=/srv/music
