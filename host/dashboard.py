@@ -60,6 +60,8 @@ def edit_manifest(manifest, operation):
         if any(s['id'] == song['id'] for s in songs):
             raise ValueError('This file is already in the library.')
         songs.append(song)
+        if song['id'] in result.get('removed', []):
+            result['removed'].remove(song['id'])
         return result
     index = next((i for i, s in enumerate(songs) if s['id'] == operation['id']), None)
     if index is None:
@@ -83,6 +85,8 @@ def edit_manifest(manifest, operation):
         if len(songs) == 1:
             raise ValueError('Keep at least one song. Add another song before removing this one.')
         songs.pop(index)
+        # The importer reads this, so a later import does not bring the song back.
+        result['removed'] = [i for i in result.get('removed', []) if i != song['id']] + [song['id']]
     elif action == 'cover':
         song['cover_sha256'] = operation['sha256']
     else:
