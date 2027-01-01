@@ -18,13 +18,22 @@ To try the Wi-Fi setup flow, start the demo and visit the address printed by the
 python3 host/wifi_portal.py --port 8080
 ```
 
-For the dashboard demo, follow the [quick start](../README.md#try-the-dashboard). To build a local music manifest, set the source directory to a folder containing MP3 or WAV files you have permission to use. The importer reads files directly inside that folder and skips subfolders. It needs FFmpeg.
+For the dashboard demo, follow the [quick start](../README.md#try-the-dashboard). To build a local music manifest, set the source directory to a folder containing MP3 or WAV files you have permission to use. The importer also reads the subfolders. It needs FFmpeg.
 
 ```sh
 music_source="$HOME/Music"
 library_dir=$(mktemp -d)
 python3 host/library.py "$music_source" --destination "$library_dir"
 ```
+
+The importer follows these rules.
+
+- The library holds up to 1,000 songs. The source can hold up to 2,000 MP3 and WAV files.
+- Songs play in folder order, then file name order. Songs in a folder come before its subfolders.
+- If one folder has an MP3 and a WAV file with the same name, the importer uses the MP3 file. Files with the same name in different folders are separate songs.
+- The importer skips hidden folders, system folders such as `__MACOSX`, and the library folder itself. It does not follow linked folders or links that lead outside the source. The report lists the skipped links.
+- A song's identity comes from its path inside the source and its audio. If you move or rename a file, it becomes a new song and needs its cover again.
+- Each import replaces the song list. Songs, titles and artists that you changed in the dashboard are not carried over.
 
 ## Browser and networking checks
 
@@ -126,7 +135,7 @@ Use these steps on a fresh Debian-based target with systemd, a working default A
    sudo systemctl daemon-reload
    ```
 
-3. Import at least one MP3 or WAV file. Set `music_source` to a directory the service account can read and traverse. Put the files directly in that directory because the importer skips subfolders.
+3. Import at least one MP3 or WAV file. Set `music_source` to a directory the service account can read and traverse. The importer includes its subfolders.
 
    ```sh
    music_source=/srv/music

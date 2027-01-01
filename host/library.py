@@ -9,10 +9,13 @@ import re
 from pathlib import Path
 import subprocess
 import shutil
+import stat
 import sys
 import tempfile
 
 LIMIT = 1000
+# Folders that macOS, Windows, Linux and Synology create beside the user's own files.
+SYSTEM_FOLDERS = {'__macosx', '$recycle.bin', 'system volume information', 'lost+found', '@eadir'}
 
 
 def atomic(path, data):
@@ -82,8 +85,12 @@ def tagged_artist(song):
     return ''
 
 
-def probe_song(path, filename=None):
-    """Full decode and probe shared by the importer and HTTP uploads."""
+def probe_song(path, filename=None, folder=''):
+    """Full decode and probe shared by the importer and HTTP uploads.
+
+    The identity covers the folder inside the source, so equal files in two albums stay two songs.
+    A file without a folder keeps the identity that earlier imports and uploads gave it.
+    """
     path = Path(path)
     filename = filename or path.name
     if Path(filename).name != filename or Path(filename).suffix.lower() not in ('.mp3', '.wav'):
@@ -99,10 +106,11 @@ def probe_song(path, filename=None):
         raise ValueError('file has no audio stream')
     with path.open('rb') as audio:
         digest = hashlib.file_digest(audio, 'sha256').hexdigest()
-    identity = hashlib.sha256(filename.encode() + b'\0' + bytes.fromhex(digest)).hexdigest()
+    source_filename = (Path(folder) / filename).as_posix()
+    identity = hashlib.sha256(source_filename.encode() + b'\0' + bytes.fromhex(digest)).hexdigest()
     tags = probe['format'].get('tags', {})
     tags_lower = {k.lower(): v for k, v in tags.items()}
-    song = dict(id=identity, path=identity + Path(filename).suffix.lower(), source_filename=filename,
+    song = dict(id=identity, path=identity + Path(filename).suffix.lower(), source_filename=source_filename,
                 source_path=str(path.resolve()), source_sha256=digest, duration=float(probe['format']['duration']),
                 title=tags_lower.get('title', '').strip() or Path(filename).stem,
                 metadata=tags, stream_metadata=streams)
@@ -125,31 +133,87 @@ def copy_audio(source, target):
             os.unlink(name)
 
 
+def shown(path):
+    """A path for reports. Undecodable bytes in old file names stay printable."""
+    return path.as_posix().encode(errors='backslashreplace').decode()
+
+
+def find_audio(source, destination):
+    """List audio paths relative to the source in play order, and report what was left out."""
+    root, excluded = Path(source).resolve(strict=True), destination.resolve()
+    if root == excluded:
+        raise ValueError('The library folder must be different from the music folder.')
+    inputs, skipped = [], []
+
+    def skip(path, reason):
+        skipped.append(dict(source_filename=shown(path.relative_to(root)), error=reason))
+
+    def unreadable(exc):
+        if Path(exc.filename) == root:
+            raise exc
+        skip(Path(exc.filename), f'This folder could not be read: {exc.strerror}')
+
+    # os.walk does not enter linked folders, so a link cannot leave the source or loop.
+    for directory, folders, files in os.walk(root, onerror=unreadable):
+        directory = Path(directory)
+        folders[:] = [name for name in sorted(folders) if not name.startswith('.')
+                      and name.casefold() not in SYSTEM_FOLDERS and directory / name != excluded]
+        for name in folders:
+            if os.path.islink(directory / name):
+                skip(directory / name, 'Linked folders are not imported')
+        for name in sorted(files):
+            path = directory / name
+            if path.suffix.lower() not in ('.mp3', '.wav') or name.startswith('._'):
+                continue  # macOS stores file attributes, not audio, in ._ files.
+            if os.path.islink(path):
+                target = Path(os.path.realpath(path))
+                if not target.is_relative_to(root) or target.is_relative_to(excluded) or not os.path.isfile(target):
+                    skip(path, 'A link must lead to a file inside the music folder')
+                    continue
+            try:
+                if stat.S_ISREG(path.stat().st_mode):
+                    inputs.append(path.relative_to(root))
+            except OSError as exc:
+                skip(path, f'This file could not be read: {exc.strerror}')
+    # Songs in a folder come before its subfolders. A flat folder keeps its earlier order.
+    inputs.sort(key=lambda p: ([(part.casefold(), part) for part in p.parent.parts], p.stem.casefold(), p.stem, p.name))
+    return root, inputs, skipped
+
+
 def import_library(source, destination):
     destination = Path(destination).expanduser()
-    inputs = sorted((p for p in Path(source).iterdir() if p.is_file() and p.suffix.lower() in ('.mp3', '.wav')), key=lambda p: (p.stem.casefold(), p.name))
+    root, inputs, skipped = find_audio(source, destination)
     if not inputs:
-        raise ValueError(f'No MP3 or WAV files in {source}. Files inside subfolders are not imported.')
+        reason = f' {skipped[0]["source_filename"]}: {skipped[0]["error"]}' if skipped else ''
+        raise ValueError(f'No MP3 or WAV files in {source} or its subfolders.{reason}')
     if len(inputs) > LIMIT * 2:
-        raise ValueError('too many inputs')
+        raise ValueError(f'This folder has {len(inputs)} MP3 and WAV files. The importer accepts up to {LIMIT * 2}.')
     if not all(map(shutil.which, ('ffmpeg', 'ffprobe'))):
         raise ValueError('FFmpeg is not installed. Install ffmpeg and ffprobe, then try again.')
     good, errors = {}, []
-    for path in inputs:
+    for relative in inputs:
+        path = root / relative
         try:
-            song = probe_song(path)
-            good.setdefault(path.stem, []).append((path, song))
+            song = probe_song(path, folder=relative.parent)
+            # The same name in one folder is one song in two formats. In two folders it is two songs.
+            good.setdefault((relative.parent, relative.stem), []).append((path, song))
         except subprocess.CalledProcessError:
-            errors.append(dict(source_filename=path.name, error='FFmpeg could not decode this file'))
+            errors.append(dict(source_filename=shown(relative), error='FFmpeg could not decode this file'))
         except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
-            errors.append(dict(source_filename=path.name, error=str(exc)))
+            errors.append(dict(source_filename=shown(relative), error=str(exc)))
+    for versions in good.values():
+        versions.sort(key=lambda item: (item[0].suffix.lower() != '.mp3', item[0].name))
+        chosen = versions[0][0]
+        errors += [dict(source_filename=shown(path.relative_to(root)), error=f'{chosen.name} has the same name and format')
+                   for path, _ in versions[1:] if path.suffix.lower() == chosen.suffix.lower()]
+    errors += skipped
     if not good:
         raise ValueError(f'No files could be imported. {errors[0]["source_filename"]}: {errors[0]["error"]}')
     if len(good) > LIMIT:
         raise ValueError(f'This folder has {len(good)} songs. The radio supports up to {LIMIT}.')
     selected = []
-    for stem in sorted(good, key=lambda s: (s.casefold(), s)):
-        path, song = min(good[stem], key=lambda item: (item[0].suffix.lower() != '.mp3', item[0].name))
+    for versions in good.values():
+        path, song = versions[0]
         target = destination / song['path']
         copy_audio(path, target)
         if hashlib.sha256(target.read_bytes()).hexdigest() != song['source_sha256']:
