@@ -10,6 +10,8 @@ import tempfile
 import unittest
 from unittest import mock
 
+from host import dashboard
+
 spec = importlib.util.spec_from_file_location('library', Path(__file__).resolve().parents[1] / 'host/library.py')
 library = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(library)
@@ -203,3 +205,171 @@ class ImportCommandTests(unittest.TestCase):
         songs, errors = self.imported()
         self.assertEqual([s['source_filename'] for s in songs], ['song.wav'])
         self.assertEqual([e['source_filename'] for e in errors], ['caf\\udce9/a.wav', 'Listed only/a.wav', 'Locked'])
+
+
+class ReimportTests(unittest.TestCase):
+    """Import, change the library through the dashboard, then import again. All audio is synthetic."""
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.source = self.root / 'music'
+        self.app = dashboard.Dashboard(self.root / 'data')
+        for index, name in enumerate(('A/1.wav', 'A/2.wav', 'B/1.wav')):
+            self.tone(name, 300 + index * 50)
+        self.run_import()
+
+    def tone(self, name, frequency=440):
+        path = self.source / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run(['ffmpeg', '-y', '-v', 'error', '-f', 'lavfi', '-i', f'sine=frequency={frequency}:duration=0.1',
+                        '-metadata', 'title=File ' + name, '-metadata', 'artist=File artist', str(path)],
+                       check=True, capture_output=True, timeout=30)
+        return path
+
+    def run_import(self, **options):
+        return library.import_library(self.source, self.app.library_path.parent, **options)
+
+    def songs(self):
+        return library.load(self.app.library_path)['songs']
+
+    def names(self):
+        return [song['source_filename'] for song in self.songs()]
+
+    def change(self, action, name, **fields):
+        identity = next(song['id'] for song in self.songs() if song['source_filename'] == name)
+        self.app.change_library(dict(action=action, id=identity, revision=self.app.read_library()[1], **fields))
+
+    def upload(self, path, name):
+        self.app.upload_audio(path, name, self.app.read_library()[1])
+
+    def test_dashboard_changes_survive_an_import_of_the_same_folder(self):
+        self.upload(self.tone('../upload.wav', 900), 'upload.wav')
+        self.change('edit', 'A/1.wav', title='Edited title', artist='Edited artist')
+        self.change('edit', 'A/2.wav', title='File A/2.wav', artist='')
+        self.change('move', 'B/1.wav', direction=-1)
+        cover = self.root / 'cover.png'
+        cover.write_bytes(dashboard.png(2, 2, b'\x40\x80\xc0' * 4))
+        self.app.upload_cover(cover, self.songs()[0]['id'], self.app.read_library()[1])
+        before = self.app.library_path.read_bytes()
+        for _ in range(2):
+            report = self.run_import()
+            self.assertEqual(self.app.library_path.read_bytes(), before)
+            self.assertEqual((report['songs'], report['no_longer_in_folder'], report['removed_in_dashboard']), (4, [], []))
+        self.assertEqual([(s['source_filename'], s['title'], library.tagged_artist(s)) for s in self.songs()],
+                         [('A/1.wav', 'Edited title', 'Edited artist'), ('B/1.wav', 'File B/1.wav', 'File artist'),
+                          ('A/2.wav', 'File A/2.wav', ''), ('upload.wav', 'File ../upload.wav', 'File artist')])
+        self.assertIsNotNone(self.app.state()['library']['songs'][0]['cover'])
+
+    def test_removed_song_stays_out_until_it_is_added_again(self):
+        top = self.tone('top.wav', 800)
+        self.run_import()
+        self.change('remove', 'top.wav')
+        self.change('remove', 'A/2.wav')
+        for _ in range(2):
+            self.assertEqual(self.run_import()['removed_in_dashboard'], ['top.wav', 'A/2.wav'])
+            self.assertEqual(self.names(), ['A/1.wav', 'B/1.wav'])
+        self.upload(top, 'top.wav')
+        self.assertEqual(self.run_import()['removed_in_dashboard'], ['A/2.wav'])
+        self.assertEqual(self.names(), ['A/1.wav', 'B/1.wav', 'top.wav'])
+
+    def test_removal_without_a_record_from_an_earlier_version_comes_back_once(self):
+        self.change('remove', 'A/2.wav')
+        manifest = json.loads(self.app.library_path.read_text())
+        del manifest['removed']
+        library.atomic(self.app.library_path, json.dumps(manifest).encode())
+        self.run_import()
+        self.assertEqual(self.names(), ['A/1.wav', 'A/2.wav', 'B/1.wav'])
+        self.change('remove', 'A/2.wav')
+        self.run_import()
+        self.assertEqual(self.names(), ['A/1.wav', 'B/1.wav'])
+
+    def test_new_files_join_their_album_and_the_chosen_order_stays(self):
+        for _ in range(2):
+            self.change('move', 'B/1.wav', direction=-1)
+        for name in ('A/3.wav', 'B/2.wav', '0/first.wav'):
+            self.tone(name, 700)
+        self.assertEqual(self.run_import()['songs'], 6)
+        self.assertEqual(self.names(), ['0/first.wav', 'B/1.wav', 'B/2.wav', 'A/1.wav', 'A/2.wav', 'A/3.wav'])
+
+    def test_deleted_renamed_and_changed_files_follow_the_folder_and_are_reported(self):
+        for name in ('A/1.wav', 'A/2.wav', 'B/1.wav'):
+            self.change('edit', name, title='Edited ' + name, artist='')
+        (self.source / 'A/1.wav').unlink()
+        (self.source / 'A/2.wav').rename(self.source / 'A/two.wav')
+        self.tone('B/1.wav', 999)
+        self.assertEqual(self.run_import()['no_longer_in_folder'], ['A/1.wav', 'A/2.wav', 'B/1.wav'])
+        self.assertEqual([(s['source_filename'], s['title']) for s in self.songs()],
+                         [('A/two.wav', 'File A/2.wav'), ('B/1.wav', 'File B/1.wav')])
+
+    @unittest.skipIf(os.geteuid() == 0, 'root can read every folder')
+    def test_songs_whose_files_cannot_be_read_stay(self):
+        self.change('edit', 'A/1.wav', title='Edited title', artist='')
+        self.change('edit', 'B/1.wav', title='Edited damaged', artist='')
+        before = self.songs()
+        (self.source / 'B/1.wav').write_bytes(b'synthetic damage')
+        self.tone('good.wav')
+        (self.source / 'A').chmod(0)
+        self.addCleanup((self.source / 'A').chmod, 0o700)
+        report = self.run_import()
+        self.assertEqual(report['no_longer_in_folder'], [])
+        self.assertEqual([e['source_filename'] for e in report['errors']], ['B/1.wav', 'A'])
+        self.assertEqual(self.songs()[1:], before)
+
+    def test_dashboard_change_made_during_an_import_is_kept(self):
+        self.tone('C/1.wav', 800)
+        copy_audio = library.copy_audio
+
+        def copy_while_editing(source, target):
+            if Path(source).match('C/1.wav'):
+                self.change('edit', 'A/1.wav', title='Edited meanwhile', artist='')
+            copy_audio(source, target)
+        with mock.patch.object(library, 'copy_audio', copy_while_editing):
+            self.run_import()
+        self.assertEqual(self.songs()[0]['title'], 'Edited meanwhile')
+        self.assertEqual(self.names()[-1], 'C/1.wav')
+
+    def test_limit_includes_dashboard_songs_and_leaves_the_library_unchanged(self):
+        self.upload(self.tone('../upload.wav', 900), 'upload.wav')
+        self.tone('C/1.wav', 800)
+        before = self.app.library_path.read_bytes()
+        files = sorted(self.app.library_path.parent.iterdir())
+        with mock.patch.object(library, 'LIMIT', 4):
+            with self.assertRaisesRegex(ValueError, '5 songs.*up to 4'):
+                self.run_import()
+        self.assertEqual(self.app.library_path.read_bytes(), before)
+        self.assertEqual(sorted(self.app.library_path.parent.iterdir()), files)
+
+    def test_replace_takes_everything_from_the_files(self):
+        fresh = self.app.library_path.read_bytes()
+        self.upload(self.tone('../upload.wav', 900), 'upload.wav')
+        self.change('edit', 'A/1.wav', title='Edited title', artist='')
+        self.change('remove', 'B/1.wav')
+        self.run_import(replace=True)
+        self.assertEqual(self.app.library_path.read_bytes(), fresh)
+
+    def test_unreadable_library_is_left_alone_unless_replaced(self):
+        for damage in (b'{', b'{"version":1,"songs":[]}', self.app.library_path.read_bytes()[:-3] + b',"removed":["x"]}'):
+            library.atomic(self.app.library_path, damage)
+            with self.assertRaisesRegex(ValueError, 'left unchanged.*--replace'):
+                self.run_import()
+            self.assertEqual(self.app.library_path.read_bytes(), damage)
+        errors = io.StringIO()
+        command = [str(self.source), '--destination', str(self.app.library_path.parent)]
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(errors):
+            self.assertEqual(library.main(command), 2)
+            self.assertEqual(library.main([*command, '--replace']), 0)
+        self.assertEqual(len(errors.getvalue().splitlines()), 1)
+        self.assertEqual(self.names(), ['A/1.wav', 'A/2.wav', 'B/1.wav'])
+
+    def test_folder_with_only_removed_songs_is_refused(self):
+        self.upload(self.tone('../upload.wav', 900), 'upload.wav')
+        for name in self.names()[:3]:
+            self.change('remove', name)
+        self.assertEqual(self.run_import()['songs'], 1)
+        manifest = json.loads(self.app.library_path.read_text())
+        other = self.source / 'B/1.wav'
+        manifest['songs'] = [dict(manifest['songs'][0], source_path=str(other))]
+        library.atomic(self.app.library_path, json.dumps(manifest).encode())
+        with self.assertRaisesRegex(ValueError, 'removed in the dashboard'):
+            self.run_import()

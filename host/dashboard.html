@@ -209,7 +209,7 @@ function renderSongs() {
       });
     });
     cover.append(file);
-    details.append(form, cover, el('p', 'Removing a song keeps its audio file on disk for rollback.', 'detail'), button('Remove song', async () => {
+    details.append(form, cover, el('p', 'Removing a song keeps its audio file on disk for rollback. A later import does not bring the song back.', 'detail'), button('Remove song', async () => {
       if (confirm(`Remove ${song.title} from the library? Its audio file stays on disk.`)) await libraryChange('remove', song);
     }, 'danger'));
     actions.append(moves, details);

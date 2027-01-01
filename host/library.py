@@ -70,6 +70,9 @@ def checked_manifest(value, root):
             raise ValueError('invalid source metadata')
         ids.add(identity)
         paths.add(name)
+    removed = value.get('removed', [])
+    if not isinstance(removed, list) or not all(isinstance(i, str) and re.fullmatch('[0-9a-f]{64}', i) for i in removed):
+        raise ValueError('invalid removed songs')
     return value
 
 
@@ -180,8 +183,57 @@ def find_audio(source, destination):
     return root, inputs, skipped
 
 
-def import_library(source, destination):
+def saved_library(path):
+    """The current song list. Refuse to replace one that cannot be read, because it may hold dashboard changes."""
+    if not path.exists():
+        return dict(version=1, songs=[])
+    try:
+        return load(path)
+    except (OSError, ValueError) as exc:
+        raise ValueError(f'The saved library could not be read ({exc}), so it was left unchanged. '
+                         'Use --replace to build a new one from the files.') from None
+
+
+def merge_library(saved, found, unread):
+    """Combine the saved list with the songs found in the folder, given in folder order.
+
+    The identity covers the path and the audio, so a song that is found again has the same tags as before.
+    Any difference in its saved entry is a dashboard change, and the saved entry is kept. Only imported songs
+    have a source_path, so a song without one was added in the dashboard and does not depend on the folder.
+    """
+    removed = set(saved.get('removed', []))
+    by_id = {song['id']: song for song in found}
+    songs, gone = [], []
+    for song in saved['songs']:
+        name = Path(song['source_filename'])
+        if song['id'] in by_id and 'source_path' in song:
+            songs.append(dict(song, source_path=by_id[song['id']]['source_path']))
+        elif song['id'] in by_id or 'source_path' not in song or not unread.isdisjoint(map(str, (name, *name.parents))):
+            songs.append(song)
+        else:
+            gone.append(song['source_filename'])
+    order = [song['id'] for song in songs]
+    kept, position, left_out = set(order), 0, []
+    for song in found:
+        if song['id'] in kept:
+            position = order.index(song['id']) + 1
+        elif song['id'] in removed:
+            left_out.append(song['source_filename'])
+        else:  # A new song goes after the song before it in the folder.
+            order.insert(position, song['id'])
+            songs.insert(position, song)
+            position += 1
+    return dict(saved, songs=songs), gone, left_out
+
+
+def import_library(source, destination, replace=False):
     destination = Path(destination).expanduser()
+    path = destination / 'manifest.json'
+
+    def saved():
+        return dict(version=1, songs=[]) if replace else saved_library(path)
+
+    saved()  # Report an unreadable library before the slow work.
     root, inputs, skipped = find_audio(source, destination)
     if not inputs:
         reason = f' {skipped[0]["source_filename"]}: {skipped[0]["error"]}' if skipped else ''
@@ -192,46 +244,60 @@ def import_library(source, destination):
         raise ValueError('FFmpeg is not installed. Install ffmpeg and ffprobe, then try again.')
     good, errors = {}, []
     for relative in inputs:
-        path = root / relative
+        audio = root / relative
         try:
-            song = probe_song(path, folder=relative.parent)
+            song = probe_song(audio, folder=relative.parent)
             # The same name in one folder is one song in two formats. In two folders it is two songs.
-            good.setdefault((relative.parent, relative.stem), []).append((path, song))
+            good.setdefault((relative.parent, relative.stem), []).append((audio, song))
         except subprocess.CalledProcessError:
             errors.append(dict(source_filename=shown(relative), error='FFmpeg could not decode this file'))
         except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
             errors.append(dict(source_filename=shown(relative), error=str(exc)))
+    unread = {entry['source_filename'] for entry in [*errors, *skipped]}
     for versions in good.values():
         versions.sort(key=lambda item: (item[0].suffix.lower() != '.mp3', item[0].name))
         chosen = versions[0][0]
-        errors += [dict(source_filename=shown(path.relative_to(root)), error=f'{chosen.name} has the same name and format')
-                   for path, _ in versions[1:] if path.suffix.lower() == chosen.suffix.lower()]
+        errors += [dict(source_filename=shown(audio.relative_to(root)), error=f'{chosen.name} has the same name and format')
+                   for audio, _ in versions[1:] if audio.suffix.lower() == chosen.suffix.lower()]
     errors += skipped
     if not good:
         raise ValueError(f'No files could be imported. {errors[0]["source_filename"]}: {errors[0]["error"]}')
-    if len(good) > LIMIT:
-        raise ValueError(f'This folder has {len(good)} songs. The radio supports up to {LIMIT}.')
-    selected = []
+    found = [versions[0][1] for versions in good.values()]
+
+    def merged():
+        manifest, gone, left_out = merge_library(saved(), found, unread)
+        if not manifest['songs']:
+            raise ValueError('Every song in this folder was removed in the dashboard. Use --replace to import them again.')
+        if len(manifest['songs']) > LIMIT:
+            raise ValueError(f'The library would have {len(manifest["songs"])} songs. The radio supports up to {LIMIT}.')
+        return manifest, gone, left_out
+
+    wanted = {song['id'] for song in merged()[0]['songs']}
     for versions in good.values():
-        path, song = versions[0]
+        audio, song = versions[0]
+        if song['id'] not in wanted:
+            continue
         target = destination / song['path']
-        copy_audio(path, target)
+        copy_audio(audio, target)
         if hashlib.sha256(target.read_bytes()).hexdigest() != song['source_sha256']:
             raise ValueError('copy hash mismatch')
-        selected.append(song)
-    manifest = dict(version=1, songs=selected)
+    # Reading and copying can take minutes. Merge again so that dashboard changes made meanwhile are kept.
+    manifest, gone, left_out = merged()
     data = (json.dumps(manifest, ensure_ascii=False, indent=2) + '\n').encode()
-    atomic(destination / 'manifest.json', data)
-    return dict(inputs=len(inputs), songs=len(selected), errors=errors, manifest=str(destination / 'manifest.json'), sha256=hashlib.sha256(data).hexdigest())
+    atomic(path, data)
+    return dict(inputs=len(inputs), songs=len(manifest['songs']), errors=errors, no_longer_in_folder=gone,
+                removed_in_dashboard=left_out, manifest=str(path), sha256=hashlib.sha256(data).hexdigest())
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('source', type=Path)
     parser.add_argument('--destination', type=Path, default=Path.home() / '.local/share/family-radio/library')
+    parser.add_argument('--replace', action='store_true',
+                        help='build the song list from the files only and discard every change made in the dashboard')
     args = parser.parse_args(argv)
     try:
-        result = import_library(args.source, args.destination)
+        result = import_library(args.source, args.destination, args.replace)
     except (OSError, ValueError) as exc:
         print(f'Import error: {exc}', file=sys.stderr)
         return 2

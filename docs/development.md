@@ -32,8 +32,21 @@ The importer follows these rules.
 - Songs play in folder order, then file name order. Songs in a folder come before its subfolders.
 - If one folder has an MP3 and a WAV file with the same name, the importer uses the MP3 file. Files with the same name in different folders are separate songs.
 - The importer skips hidden folders, system folders such as `__MACOSX`, and the library folder itself. It does not follow linked folders or links that lead outside the source. The report lists the skipped links.
-- A song's identity comes from its path inside the source and its audio. If you move or rename a file, it becomes a new song and needs its cover again.
-- Each import replaces the song list. Songs, titles and artists that you changed in the dashboard are not carried over.
+- A song's identity comes from its path inside the source and its contents. If you move, rename or change a file, it becomes a new song. It gets its title and artist from the file and needs its cover again.
+
+You can run the importer again at any time. It adds new files and keeps what you changed in the dashboard.
+
+- If a file is the same as before, its title, artist and place in the list stay as they are in the library.
+- Songs that you added in the dashboard stay.
+- Songs that you removed in the dashboard do not come back. The report lists them under `removed_in_dashboard`. This works for songs removed with this version or later. Earlier versions did not record removals, so such a song comes back once. Remove it again to keep it out.
+- A new song goes after the song that comes before it in the folder.
+- If a file is no longer in the folder, its song leaves the library, and so do its dashboard changes. The report lists it under `no_longer_in_folder`. If the file is there but cannot be read, its song stays.
+
+To take everything from the files again, add `--replace`. This discards every dashboard change: titles, artists, order, added songs and removals. Covers stay with files that did not change.
+
+```sh
+python3 host/library.py "$music_source" --destination "$library_dir" --replace
+```
 
 ## Browser and networking checks
 
@@ -135,7 +148,7 @@ Use these steps on a fresh Debian-based target with systemd, a working default A
    sudo systemctl daemon-reload
    ```
 
-3. Import at least one MP3 or WAV file. Set `music_source` to a directory the service account can read and traverse. The importer includes its subfolders.
+3. Import at least one MP3 or WAV file. Set `music_source` to a directory the service account can read and traverse. The importer includes its subfolders. To add music later, put the files in the same directory and run this step again. Then restart the player. Your dashboard changes stay.
 
    ```sh
    music_source=/srv/music
