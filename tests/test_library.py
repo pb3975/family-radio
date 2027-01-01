@@ -316,6 +316,72 @@ class ReimportTests(unittest.TestCase):
         self.assertEqual([e['source_filename'] for e in report['errors']], ['B/1.wav', 'A'])
         self.assertEqual(self.songs()[1:], before)
 
+    def add_both_formats(self):
+        """A/song.mp3 and A/song.wav are one song. The first import takes the MP3."""
+        self.tone('A/song.mp3', 800)
+        self.tone('A/song.wav', 800)
+        self.run_import()
+        self.assertEqual(self.names(), ['A/1.wav', 'A/2.wav', 'A/song.mp3', 'B/1.wav'])
+
+    def test_unreadable_mp3_keeps_its_song_without_adding_the_wav(self):
+        self.add_both_formats()
+        self.change('edit', 'A/song.mp3', title='Edited title', artist='')
+        before = self.songs()
+        (self.source / 'A/song.mp3').write_bytes(b'synthetic damage')
+        with mock.patch.object(library, 'LIMIT', 4):
+            report = self.run_import()
+        self.assertEqual([e['source_filename'] for e in report['errors']], ['A/song.mp3'])
+        self.assertEqual(self.songs(), before)
+
+    def test_song_continues_with_the_other_format_when_its_file_is_deleted(self):
+        self.add_both_formats()
+        self.change('edit', 'A/song.mp3', title='Edited title', artist='')
+        self.change('move', 'A/song.mp3', direction=-1)
+        (self.source / 'A/song.mp3').unlink()
+        self.assertEqual(self.run_import()['no_longer_in_folder'], [])
+        self.assertEqual(self.names(), ['A/1.wav', 'A/song.wav', 'A/2.wav', 'B/1.wav'])
+        song = self.songs()[1]
+        self.assertEqual((song['title'], library.tagged_artist(song)), ('Edited title', ''))
+        audio = (self.app.library_path.parent / song['path']).read_bytes()
+        self.assertEqual(audio, (self.source / 'A/song.wav').read_bytes())
+        before = self.songs()
+        self.run_import()
+        self.assertEqual(self.songs(), before)
+
+    def test_deleted_mp3_does_not_repeat_a_wav_that_is_already_saved(self):
+        self.tone('song.mp3', 800)
+        wav = self.tone('song.wav', 800)
+        self.run_import()
+        self.upload(wav, 'song.wav')
+        (self.source / 'song.mp3').unlink()
+        self.assertEqual(self.run_import()['no_longer_in_folder'], ['song.mp3'])
+        self.assertEqual(self.names(), ['A/1.wav', 'A/2.wav', 'B/1.wav', 'song.wav'])
+
+    def test_removed_song_does_not_return_in_the_other_format(self):
+        self.add_both_formats()
+        self.change('remove', 'A/song.mp3')
+        mp3 = self.source / 'A/song.mp3'
+        for prepare in (lambda: None, lambda: mp3.write_bytes(b'synthetic damage'), mp3.unlink):
+            prepare()
+            self.assertEqual(len(self.run_import()['removed_in_dashboard']), 1)
+            self.assertEqual(self.names(), ['A/1.wav', 'A/2.wav', 'B/1.wav'])
+
+    def test_mp3_added_beside_a_removed_wav_stays_out(self):
+        self.change('remove', 'A/1.wav')
+        self.tone('A/1.mp3', 800)
+        self.assertEqual(self.run_import()['removed_in_dashboard'], ['A/1.mp3'])
+        self.assertEqual(self.names(), ['A/2.wav', 'B/1.wav'])
+
+    def test_mp3_added_beside_a_saved_wav_does_not_replace_or_repeat_it(self):
+        self.change('edit', 'A/1.wav', title='Edited title', artist='')
+        before = self.songs()
+        self.tone('A/1.mp3', 800)
+        for _ in range(2):
+            self.assertEqual(self.run_import()['no_longer_in_folder'], [])
+            self.assertEqual(self.songs(), before)
+        self.run_import(replace=True)
+        self.assertEqual(self.names(), ['A/1.mp3', 'A/2.wav', 'B/1.wav'])
+
     def test_dashboard_change_made_during_an_import_is_kept(self):
         self.tone('C/1.wav', 800)
         copy_audio = library.copy_audio

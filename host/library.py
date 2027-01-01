@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Validate and import a private local audio library. Originals remain untouched."""
 import argparse
+import functools
 import hashlib
 import json
 import os
@@ -88,6 +89,10 @@ def tagged_artist(song):
     return ''
 
 
+def song_identity(source_filename, digest):
+    return hashlib.sha256(source_filename.encode() + b'\0' + bytes.fromhex(digest)).hexdigest()
+
+
 def probe_song(path, filename=None, folder=''):
     """Full decode and probe shared by the importer and HTTP uploads.
 
@@ -110,7 +115,7 @@ def probe_song(path, filename=None, folder=''):
     with path.open('rb') as audio:
         digest = hashlib.file_digest(audio, 'sha256').hexdigest()
     source_filename = (Path(folder) / filename).as_posix()
-    identity = hashlib.sha256(source_filename.encode() + b'\0' + bytes.fromhex(digest)).hexdigest()
+    identity = song_identity(source_filename, digest)
     tags = probe['format'].get('tags', {})
     tags_lower = {k.lower(): v for k, v in tags.items()}
     song = dict(id=identity, path=identity + Path(filename).suffix.lower(), source_filename=source_filename,
@@ -194,30 +199,65 @@ def saved_library(path):
                          'Use --replace to build a new one from the files.') from None
 
 
-def merge_library(saved, found, unread):
+def merge_library(saved, found, unread, copy_digest):
     """Combine the saved list with the songs found in the folder, given in folder order.
 
-    The identity covers the path and the audio, so a song that is found again has the same tags as before.
+    Each item in found lists one song's readable formats, the preferred one first. One folder and name is one song,
+    so at most one format is in the library, and a saved song goes before another format of it.
+
+    The identity covers the path and the audio, so a file that is found again has the same tags as before.
     Any difference in its saved entry is a dashboard change, and the saved entry is kept. Only imported songs
     have a source_path, so a song without one was added in the dashboard and does not depend on the folder.
     """
-    removed = set(saved.get('removed', []))
-    by_id = {song['id']: song for song in found}
-    songs, gone = [], []
+    def slot(song):
+        name = Path(song['source_filename'])
+        return name.parent, name.stem
+
+    by_id = {song['id']: song for formats in found for song in formats}
+    by_slot = {slot(formats[0]): formats for formats in found}
+    saved_ids = {song['id'] for song in saved['songs']}
+    songs, gone, taken = [], [], {}
     for song in saved['songs']:
         name = Path(song['source_filename'])
-        if song['id'] in by_id and 'source_path' in song:
-            songs.append(dict(song, source_path=by_id[song['id']]['source_path']))
-        elif song['id'] in by_id or 'source_path' not in song or not unread.isdisjoint(map(str, (name, *name.parents))):
+        formats = by_slot.get(slot(song), [])
+        if song['id'] in by_id:
+            if 'source_path' in song:
+                song = dict(song, source_path=by_id[song['id']]['source_path'])
+        elif not unread.isdisjoint(map(str, (name, *name.parents))):
+            pass  # The file is there but cannot be read now. Keep its song.
+        elif 'source_path' not in song:
             songs.append(song)
+            continue
+        elif (formats and slot(song) not in taken and formats[0]['id'] not in saved_ids
+              and song['source_filename'] not in [other['source_filename'] for other in formats]):
+            # Only the other format is left. Continue the song with that file.
+            song = dict(song, **{key: formats[0][key] for key in
+                                 ('id', 'path', 'source_filename', 'source_path', 'source_sha256', 'duration')})
+            song.pop('cover_sha256', None)
         else:
             gone.append(song['source_filename'])
-    order = [song['id'] for song in songs]
-    kept, position, left_out = set(order), 0, []
-    for song in found:
-        if song['id'] in kept:
-            position = order.index(song['id']) + 1
-        elif song['id'] in removed:
+            continue
+        songs.append(song)
+        taken[slot(song)] = song['id']
+
+    removed = set(saved.get('removed', []))
+
+    def was_removed(formats):
+        if any(song['id'] in removed for song in formats):
+            return True
+        # The other format may be gone from the folder, but the library keeps the audio of a removed song.
+        name = Path(formats[0]['source_filename'])
+        names = [name.with_suffix(suffix).as_posix() for suffix in ('.mp3', '.MP3', '.wav', '.WAV')
+                 if suffix.lower() != name.suffix.lower()]
+        return any(song_identity(other, digest) == identity for identity in removed - by_id.keys()
+                   if (digest := copy_digest(identity)) for other in names)
+
+    order, position, left_out = [song['id'] for song in songs], 0, []
+    for formats in found:
+        song = formats[0]
+        if slot(song) in taken:
+            position = order.index(taken[slot(song)]) + 1
+        elif was_removed(formats):
             left_out.append(song['source_filename'])
         else:  # A new song goes after the song before it in the folder.
             order.insert(position, song['id'])
@@ -256,16 +296,21 @@ def import_library(source, destination, replace=False):
     unread = {entry['source_filename'] for entry in [*errors, *skipped]}
     for versions in good.values():
         versions.sort(key=lambda item: (item[0].suffix.lower() != '.mp3', item[0].name))
-        chosen = versions[0][0]
-        errors += [dict(source_filename=shown(audio.relative_to(root)), error=f'{chosen.name} has the same name and format')
-                   for audio, _ in versions[1:] if audio.suffix.lower() == chosen.suffix.lower()]
     errors += skipped
     if not good:
         raise ValueError(f'No files could be imported. {errors[0]["source_filename"]}: {errors[0]["error"]}')
-    found = [versions[0][1] for versions in good.values()]
+    found = [[song for _, song in versions] for versions in good.values()]
+
+    @functools.cache
+    def copy_digest(identity):
+        for suffix in ('.mp3', '.wav'):
+            copy = destination / (identity + suffix)
+            if copy.is_file():
+                with copy.open('rb') as audio:
+                    return hashlib.file_digest(audio, 'sha256').hexdigest()
 
     def merged():
-        manifest, gone, left_out = merge_library(saved(), found, unread)
+        manifest, gone, left_out = merge_library(saved(), found, unread, copy_digest)
         if not manifest['songs']:
             raise ValueError('Every song in this folder was removed in the dashboard. Use --replace to import them again.')
         if len(manifest['songs']) > LIMIT:
@@ -273,8 +318,7 @@ def import_library(source, destination, replace=False):
         return manifest, gone, left_out
 
     wanted = {song['id'] for song in merged()[0]['songs']}
-    for versions in good.values():
-        audio, song = versions[0]
+    for audio, song in (version for versions in good.values() for version in versions):
         if song['id'] not in wanted:
             continue
         target = destination / song['path']
@@ -283,6 +327,12 @@ def import_library(source, destination, replace=False):
             raise ValueError('copy hash mismatch')
     # Reading and copying can take minutes. Merge again so that dashboard changes made meanwhile are kept.
     manifest, gone, left_out = merged()
+    used = {song['id'] for song in manifest['songs']}
+    for versions in good.values():
+        chosen = next((audio for audio, song in versions if song['id'] in used), versions[0][0])
+        errors += [dict(source_filename=shown(audio.relative_to(root)), error=f'{chosen.name} has the same name and format')
+                   for audio, song in versions if audio != chosen and audio.suffix.lower() == chosen.suffix.lower()
+                   and song['id'] not in used]
     data = (json.dumps(manifest, ensure_ascii=False, indent=2) + '\n').encode()
     atomic(path, data)
     return dict(inputs=len(inputs), songs=len(manifest['songs']), errors=errors, no_longer_in_folder=gone,
