@@ -9,6 +9,7 @@ import re
 from pathlib import Path
 import subprocess
 import shutil
+import sys
 import tempfile
 
 LIMIT = 1000
@@ -127,15 +128,25 @@ def copy_audio(source, target):
 def import_library(source, destination):
     destination = Path(destination).expanduser()
     inputs = sorted((p for p in Path(source).iterdir() if p.is_file() and p.suffix.lower() in ('.mp3', '.wav')), key=lambda p: (p.stem.casefold(), p.name))
+    if not inputs:
+        raise ValueError(f'No MP3 or WAV files in {source}. Files inside subfolders are not imported.')
     if len(inputs) > LIMIT * 2:
         raise ValueError('too many inputs')
+    if not all(map(shutil.which, ('ffmpeg', 'ffprobe'))):
+        raise ValueError('FFmpeg is not installed. Install ffmpeg and ffprobe, then try again.')
     good, errors = {}, []
     for path in inputs:
         try:
             song = probe_song(path)
             good.setdefault(path.stem, []).append((path, song))
+        except subprocess.CalledProcessError:
+            errors.append(dict(source_filename=path.name, error='FFmpeg could not decode this file'))
         except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
             errors.append(dict(source_filename=path.name, error=str(exc)))
+    if not good:
+        raise ValueError(f'No files could be imported. {errors[0]["source_filename"]}: {errors[0]["error"]}')
+    if len(good) > LIMIT:
+        raise ValueError(f'This folder has {len(good)} songs. The radio supports up to {LIMIT}.')
     selected = []
     for stem in sorted(good, key=lambda s: (s.casefold(), s)):
         path, song = min(good[stem], key=lambda item: (item[0].suffix.lower() != '.mp3', item[0].name))
@@ -144,17 +155,25 @@ def import_library(source, destination):
         if hashlib.sha256(target.read_bytes()).hexdigest() != song['source_sha256']:
             raise ValueError('copy hash mismatch')
         selected.append(song)
-    if not selected or len(selected) > LIMIT:
-        raise ValueError('empty or oversized library')
     manifest = dict(version=1, songs=selected)
     data = (json.dumps(manifest, ensure_ascii=False, indent=2) + '\n').encode()
     atomic(destination / 'manifest.json', data)
     return dict(inputs=len(inputs), songs=len(selected), errors=errors, manifest=str(destination / 'manifest.json'), sha256=hashlib.sha256(data).hexdigest())
 
 
-if __name__ == '__main__':
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('source', type=Path)
     parser.add_argument('--destination', type=Path, default=Path.home() / '.local/share/family-radio/library')
-    args = parser.parse_args()
-    print(json.dumps(import_library(args.source, args.destination), indent=2, ensure_ascii=False))
+    args = parser.parse_args(argv)
+    try:
+        result = import_library(args.source, args.destination)
+    except (OSError, ValueError) as exc:
+        print(f'Import error: {exc}', file=sys.stderr)
+        return 2
+    print(json.dumps(result, indent=2, ensure_ascii=False))
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

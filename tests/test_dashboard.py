@@ -5,8 +5,11 @@ import hashlib
 import http.client
 import io
 import json
+import os
 from pathlib import Path
+import shlex
 import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -191,6 +194,29 @@ class DashboardHTTPTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '0700'):
             dashboard.Dashboard(self.root)
         self.app.private.chmod(0o700)
+
+    def test_printed_login_command_opens_this_server_from_another_folder(self):
+        data = self.root / 'synthetic data'
+        home = self.root / 'home'
+        home.mkdir()
+        environment = dict(os.environ, HOME=str(home))
+        server = subprocess.Popen([sys.executable, dashboard.__file__, 'serve', '--data-dir', str(data), '--port', '0'],
+                                  stdout=subprocess.PIPE, text=True, env=environment)
+        try:
+            server.stdout.readline()
+            hint = server.stdout.readline()
+            self.assertNotIn('token=', hint, 'a log never receives a login link')
+            command = shlex.split(hint.split(': ', 1)[1])
+            link = urlsplit(subprocess.run([sys.executable, *command[1:]], cwd=home, env=environment, check=True,
+                                           capture_output=True, text=True, timeout=15).stdout.strip())
+            connection = http.client.HTTPConnection(link.hostname, link.port, timeout=15)
+            with contextlib.closing(connection):
+                connection.request('GET', link.path + '?' + link.query)
+                self.assertEqual(connection.getresponse().status, 303)
+            self.assertEqual(list(home.iterdir()), [], 'the command does not create a second data directory')
+        finally:
+            server.terminate()
+            server.communicate(timeout=15)
 
     def test_cross_origin_and_wrong_content_type_do_not_change_data(self):
         fields = dict(action='add', kind='artist', identity='A' * 22, revision=0)
